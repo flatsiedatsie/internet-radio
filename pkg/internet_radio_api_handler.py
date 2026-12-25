@@ -2,6 +2,7 @@
 
 import os
 import re
+import sys
 import json
 import time
 from time import sleep
@@ -125,7 +126,6 @@ class InternetRadioAPIHandler(APIHandler):
                         state = 'ok'
                         try:
                             if name != "" and stream_url.startswith('http'):
-                                print("- add: valid inputs")
                                 self.adapter.persistent_data['stations'].append({'name':name,'stream_url':stream_url})
                             
                                 self.adapter.devices['internet-radio'].update_stations_property()
@@ -136,6 +136,7 @@ class InternetRadioAPIHandler(APIHandler):
                                 state = "Please provide a valid name"
                         except Exception as ex:
                             print("Error adding: " + str(ex))
+                            state = 'Error: could not add station'
                         
                         return APIResponse(
                           status=200,
@@ -151,6 +152,8 @@ class InternetRadioAPIHandler(APIHandler):
                             volume = self.adapter.persistent_data['volume'] - 5
                             if volume > 100:
                                 volume = 100
+                            if volume < 0:
+                                volume = 0
                             #self.adapter.set_audio_volume(self.adapter.persistent_data['volume'])
                             
                             if self.DEBUG:
@@ -256,15 +259,17 @@ class InternetRadioAPIHandler(APIHandler):
                         #url = str(request.body['url'])
                         #desired_state = bool(request.body['desired_state']) 
                         opposite = not self.adapter.persistent_data['playing']
+                        state = 'ok'
                         try:
                             self.adapter.set_radio_state(opposite)        
                         except Exception as ex:
                             print("API: error setting station state: " + str(ex))
+                            state = 'Error: could not change radio state'
                             
                         return APIResponse(
                           status=200,
                           content_type='application/json',
-                          content=json.dumps({'state' : 'ok', 'playing': opposite, 'volume': self.adapter.persistent_data['volume']}),
+                          content=json.dumps({'state' : state, 'playing': self.adapter.persistent_data['playing'], 'volume': self.adapter.persistent_data['volume']}),
                         )
                         
                     elif action == 'delete':
@@ -277,9 +282,13 @@ class InternetRadioAPIHandler(APIHandler):
                             if len(self.adapter.persistent_data['stations']) > 1: #one station must remain
                                 
                                 # if we're deleting the station that is playing, play another station first
+                                # (pick the first station that is NOT the one being deleted)
                                 if self.adapter.persistent_data['station'] == name:
-                                    self.adapter.persistent_data['station'] = self.adapter.persistent_data['stations'][0]['name']
-                                    self.adapter.set_radio_station(self.adapter.persistent_data['station'])
+                                    for station in self.adapter.persistent_data['stations']:
+                                        if station['name'] != name:
+                                            self.adapter.persistent_data['station'] = station['name']
+                                            break
+                                    self.adapter.set_radio_station(self.adapter.persistent_data['station'], self.adapter.persistent_data['playing'])
                             
                                 # remove it from the stations list
                                 for i in range(len(self.adapter.persistent_data['stations'])):
@@ -291,6 +300,8 @@ class InternetRadioAPIHandler(APIHandler):
                                 self.adapter.devices['internet-radio'].update_stations_property()
                                 
                                 self.adapter.save_persistent_data()
+                            else:
+                                state = 'Error: cannot delete the last remaining station'
                             
                         except Exception as ex:
                             if self.DEBUG:

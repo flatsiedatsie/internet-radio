@@ -104,6 +104,7 @@
 			//console.log(this.content);
 			try{
 				clearInterval(this.interval);
+				this.interval = null;
 			}
 			catch(e){
 				//console.log("no interval to clear?: " + e);
@@ -157,7 +158,9 @@
             
             // Station name popup close
 			this.view.querySelector('#extension-internet-radio-input-popup').addEventListener('click', (event) => {
-				console.log("popup clicked. event: ", event);
+				if(this.debug){
+					console.log("internet radio debug: popup clicked. event: ", event);
+				}
 				if(event.target.getAttribute('id') == 'extension-internet-radio-input-popup'){
 				    this.view.querySelector('#extension-internet-radio-input-popup').classList.add('extension-internet-radio-hidden');
 				}
@@ -204,14 +207,14 @@
                         const new_url = prompt('Please provide the URL of the stream');
                         const new_name = prompt('Please give this station a name');
                     
-                        if(new_name != "" && new_url.startsWith('http')){
+                        if(new_name && new_url && new_name != "" && new_url.startsWith('http')){
         					// Send new values to backend
         					window.API.postJson(
         						`/extensions/${this.id}/api/ajax`,
         						{'action':'add', 'name':new_name, 'stream_url':new_url}
         					).then((body) => { 
         						//console.log("add item reaction: ", body);
-                                if(body.state = 'ok'){
+                                if(body.state == 'ok'){
                                     alert("The station has been added.");
                                     this.get_init_data();
                                 }else{
@@ -246,8 +249,15 @@
                     this.entered_search_page = true;
                     this.get_radiobrowser_base_url_random()
                     .then((url) =>{
+                        if(!url){
+                            throw new Error('No radio-browser server is available');
+                        }
                         this.radio_browser_server = url;
                         //console.log("radiobrowser.info url: " + url);
+                    })
+                    .catch((err) => {
+                        this.entered_search_page = false;
+                        console.error('internet radio: could not select a radio-browser server: ', err);
                     });
                 }
     			try{
@@ -707,6 +717,25 @@
                 options = {};
             }
             
+            // If no radio-browser server has been selected yet (the selection is
+            // asynchronous), fetch one first and then retry this search.
+            if(this.radio_browser_server == ""){
+                this.entered_search_page = true;
+                this.get_radiobrowser_base_url_random()
+                .then((url) =>{
+                    if(!url){
+                        throw new Error('No radio-browser server is available');
+                    }
+                    this.radio_browser_server = url;
+                    this.send_search(options);
+                })
+                .catch((err) => {
+                    this.entered_search_page = false;
+                    console.error('internet radio: could not select a radio-browser server: ', err);
+                });
+                return;
+            }
+            
             // Query type
             var query_type = 'search';
             if(typeof options.query_type != 'undefined') {
@@ -766,20 +795,16 @@
             
             //console.log("items and length: ", items, items.length);
             
-            if(items.length > 1){
-                if(query_type == 'search'){
-                    api_path = this.radio_browser_server + '/json/stations/' + query_type + '?' + items.join('&');   
-                }
-                
+            if(query_type == 'search'){
+            	if(items.length > 1){
+            		api_path = this.radio_browser_server + '/json/stations/search?' + items.join('&');
+            	}
             }
-            else if(query_type == 'bytagexact'){
-                //console.log("searching by exact tag");
-                if(typeof options.tag != 'undefined'){
-                    api_path = this.radio_browser_server + '/json/stations/' + query_type + '/'  + options.tag + '?' + items.join('&');   
-                }
-            }
-            else{
-                //console.log("doing a last_click search (semi-random)");
+            else if(query_type == 'bytagexact' && typeof options.tag != 'undefined'){
+            	// Searching instead of using the 'bytagexact' path, as that ignores the selected country
+            	items.push('tag=' + encodeURIComponent(options.tag));
+            	items.push('tagExact=true');
+            	api_path = this.radio_browser_server + '/json/stations/search?' + items.join('&');
             }
 
             //console.log("api_path = ", api_path);
@@ -787,6 +812,13 @@
             this.radio_search(api_path).then((found_stations) =>{
                 //console.log("search result: ", found_stations);
                 this.regenerate_items(found_stations, "search");
+            })
+            .catch((err) => {
+            	console.error("internet radio: search failed: ", err);
+            	const results_el = this.view.querySelector('#extension-internet-radio-search-results-list');
+            	if(results_el){
+            		results_el.textContent = "Could not search for radio stations. Is there an internet connection?";
+            	}
             });
 
 
@@ -850,7 +882,7 @@
                     
                     if(page == 'search'){
                         station_name = items[item].name;
-                        stream_url = items[item].url_resolved;
+                        stream_url = items[item].url_resolved || items[item].url || '';
                         
                         // Add tags
                         if(typeof items[item].tags != "undefined"){
@@ -881,7 +913,7 @@
                     }
                     
                     // Remove potential tracking data from URL
-                    if(stream_url.indexOf('?') !== -1){
+                    if(page == 'search' && stream_url.indexOf('?') !== -1){
                         //console.log("removing potential tracking string from: " + stream_url );
                         stream_url = stream_url.substring(0, stream_url.indexOf('?'));
                     }
@@ -949,6 +981,10 @@
         							//console.log("delete item reaction: ", body);
                                     if(body.state == 'ok'){
                                         parent4.removeChild(parent3);
+                                    }
+                                    else{
+                                    	parent3.classList.remove("extension-internet-radio-item-delete");
+                                    	alert(body.state);
                                     }
 
         						}).catch((err) => {
@@ -1053,11 +1089,10 @@
 							if(this.debug){
 							    console.log("debug: pause reaction: ", body);
 							}
-                            console.log("debug: pause reaction: ", body);
                             if(body.state == 'ok'){
                                 this.playing = false;
                                 document.body.classList.remove('extension-internet-radio-playing');
-                                event.path[2].classList.remove('extension-internet-radio-item-playing');
+                                event.target.closest('.extension-internet-radio-item').classList.remove('extension-internet-radio-item-playing');
                                 this.view.querySelector('#extension-internet-radio-now-playing').innerText = "";
                             }
 
@@ -1132,10 +1167,8 @@
             //console.log("start audio");
 			
 			if(typeof url == 'string'){
-				if(url.startsWith('https://') && window.location.protocol == 'http'){
-					url = url.replace('https://','http://');
-				}
-				else if(url.startsWith('http://') && window.location.protocol == 'https'){
+				// Browsers block http audio on a https page
+				if(url.startsWith('http://') && window.location.protocol == 'https:'){
 					url = url.replace('http://','https://');
 				}
 				
@@ -1148,7 +1181,15 @@
 	                this.view.audio_player.src = url;
 	            }
             
-	            this.view.audio_player.play();
+	            this.view.audio_player.play().catch((err) => {
+	            	// Quickly switching to another preview also ends up here, and is not a problem
+	            	if(err.name != 'AbortError'){
+	            		console.error("internet radio: could not play preview: ", err);
+	            		document.querySelectorAll('.extension-internet-radio-preview').forEach((el) => {
+	            			el.dataset.playing = "false";
+	            		});
+	            	}
+	            });
 			}
             
             
@@ -1156,8 +1197,10 @@
     
         stop_audio_in_browser(){
             //console.log("stop audio");
-            this.view.audio_player.pause();
-            this.view.audio_player.src = "";
+            if(this.view.audio_player){
+            	this.view.audio_player.pause();
+            	this.view.audio_player.src = "";
+            }
             try{
                 const preview_buttons = document.querySelectorAll('.extension-internet-radio-preview');
                 for (var i = 0; i < preview_buttons.length; ++i) {
@@ -1180,7 +1223,7 @@
             return new Promise((resolve, reject)=>{
                 var request = new XMLHttpRequest()
                 // If you need https, please use the fixed server fr1.api.radio-browser.info for this request only
-                request.open('GET', window.location.protocol + '://all.api.radio-browser.info/json/servers', true);
+                request.open('GET', '//all.api.radio-browser.info/json/servers', true);
                 request.onload = function() {
                     if (request.status >= 200 && request.status < 300){
                         var items = JSON.parse(request.responseText).map(x=>"https://" + x.name);
@@ -1189,6 +1232,7 @@
                         reject(request.statusText);
                     }
                 }
+                request.onerror = () => reject(new Error('Network error'));
                 request.send();
             });
         }
@@ -1208,6 +1252,7 @@
                         reject(request.statusText);
                     }
                 }
+                request.onerror = () => reject(new Error('Network error'));
                 request.send();
             });
         }
@@ -1238,6 +1283,7 @@
                         reject(request.statusText);
                     }
                 }
+                request.onerror = () => reject(new Error('Network error'));
                 request.send();
             });
         }

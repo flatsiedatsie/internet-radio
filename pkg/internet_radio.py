@@ -21,9 +21,13 @@ import sys
 os.environ["XDG_RUNTIME_DIR"] = "/run/user/1000"
 os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/run/user/1000/bus"
 
-import vlc
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib'))
+try:
+    import vlc
+except Exception as ex:
+    vlc = None
+    print("VLC python module could not be loaded: " + str(ex))
 
 import json
 import math
@@ -122,7 +126,7 @@ class InternetRadioAdapter(Adapter):
         vlc_check_output = run_command('which vlc')
         if vlc_check_output != None:
             if '/vlc' in vlc_check_output:
-                self.use_vlc = True
+                self.use_vlc = vlc is not None
 
        
         print("self.use_vlc: ", self.use_vlc)
@@ -314,7 +318,9 @@ class InternetRadioAdapter(Adapter):
             print("couldn't set the radio station name to what it was before: " + str(ex))
 
 
+
         # Restore power
+        self.in_first_run = False # from now on selecting a station also starts it
         try:
             if bool(self.persistent_data['power']) == True:
                 self.set_radio_state(bool(self.persistent_data['power']))
@@ -461,10 +467,13 @@ class InternetRadioAdapter(Adapter):
 
         if self.vlc_player == None:
             if self.pipewire_enabled:
-                self.vlc_instance = vlc.Instance('--no-lua','--aout=pipewire','--vout=none','--file-caching=3000')
+                #self.vlc_instance = vlc.Instance('--no-lua','--aout=pipewire','--vout=none','--file-caching=3000')
+                #self.vlc_instance = vlc.Instance('--no-lua','--aout=pipewire','--vout=none')
                 #self.vlc_instance = vlc.Instance('--no-lua','--vout=none','--file-caching=3000' )
+                self.vlc_instance = vlc.Instance('--no-lua','--vout=none')
             else:
-                self.vlc_instance = vlc.Instance('--no-lua','--aout=alsa','--vout=none','--file-caching=3000')
+                #self.vlc_instance = vlc.Instance('--no-lua','--aout=alsa','--vout=none','--file-caching=3000')
+                self.vlc_instance = vlc.Instance('--no-lua','--aout=alsa','--vout=none')
             #self.vlc_instance = vlc.Instance('--no-lua','--aout=alsa','--vout=none')
             
             #self.vlc_player = vlc.MediaPlayer()
@@ -472,7 +481,7 @@ class InternetRadioAdapter(Adapter):
             #self.vlc_current_output = self.vlc_player.audio_output_device_get()
 
             mods = self.vlc_player.audio_output_device_enum()
-            if self.DEBUG:
+            if self.DEBUG and mods:
                 print(" internet radio debug: ensure_vlc: vlc_player mods: ", dir(mods.contents))
             if mods:
                 index = 0
@@ -628,7 +637,7 @@ class InternetRadioAdapter(Adapter):
                 return ""
                 
             if self.current_stream_has_now_playing_info == False:
-                return
+                return ""
                 
             #if self.DEBUG:
             #    print("in get_artist (a.k.a. get now_playing), with url: " + str(url))
@@ -666,13 +675,15 @@ class InternetRadioAdapter(Adapter):
             
             radio_session = requests.Session()
 
-            radio = radio_session.get(url, headers={'Icy-MetaData': '1'}, stream=True)
+            radio = radio_session.get(url, headers={'Icy-MetaData': '1'}, stream=True, timeout=10)
 
             try:
                 metaint = int(radio.headers['icy-metaint'])
                 
             except Exception as ex:
-                return
+                radio_session.close()
+                self.current_stream_has_now_playing_info = False # this station doesn't provide now_playing information
+                return ""
 
             stream = radio.raw
             #print("stream: " + str(stream))
@@ -691,13 +702,17 @@ class InternetRadioAdapter(Adapter):
                 #print("meta data: " + str(meta_data))
 
                 #stream_title = re.search(br"StreamTitle='([^']*)';", meta_data)
-                stream_title = re.search(br"StreamTitle='([^;]*)';", meta_data)
+                stream_title = re.search(br"StreamTitle='(.*?)';", meta_data)
             
 
                 if stream_title:
                     if self.DEBUG:
                         print("debug: stream title: " + str(stream_title))
-                    stream_title = stream_title.group(1).decode(encoding, errors='replace')
+                    stream_title = stream_title.group(1)
+                    try:
+                        stream_title = stream_title.decode('utf-8')
+                    except UnicodeDecodeError:
+                        stream_title = stream_title.decode(encoding, errors='replace')
 
                     if info != stream_title:
                         
@@ -753,7 +768,7 @@ class InternetRadioAdapter(Adapter):
 # MAIN SETTING OF THE RADIO STATES
 #
 
-    def set_radio_station(self, station_name):
+    def set_radio_station(self, station_name, play=True):
         if self.DEBUG:
             print("Setting radio station to: " + str(station_name))
             
@@ -807,6 +822,12 @@ class InternetRadioAdapter(Adapter):
                     if self.DEBUG:
                         print("URL ended with .m3u or .pls (is a playlist): " + str(url))
                     url = self.scrape_url_from_playlist(url)
+                    if url == None:
+                        # The playlist could not be loaded, or had no stream in it
+                        if not self.in_first_run:
+                            self.set_radio_state(False)
+                        self.set_status_on_thing("Error with station")
+                        return
                     if self.DEBUG:
                         print("Extracted URL = " + str(url))
 
@@ -825,7 +846,7 @@ class InternetRadioAdapter(Adapter):
                     self.in_first_run = False
                     if self.DEBUG:
                         print("Set first_run to false")
-                else:
+                elif play:
                     if self.DEBUG:
                         print("Station changed. Next: turning on the radio\n")
                     self.set_radio_state(True)
@@ -873,6 +894,7 @@ class InternetRadioAdapter(Adapter):
             #  turn on
             #
             if power:
+                player_start_failed = False
                 
                 if self.use_vlc:
                     
@@ -926,7 +948,8 @@ class InternetRadioAdapter(Adapter):
                                 print("self.actual_audio_output_device: " + str(self.actual_audio_output_device))
                             #self.vlc_player.audio_output_device_set(None, self.actual_audio_output_device)
                             #self.vlc_player.pause()
-                            print("audio_output_device_get(): " + str(self.vlc_player.audio_output_device_get()))
+                            if self.DEBUG:
+                                print("audio_output_device_get(): " + str(self.vlc_player.audio_output_device_get()))
                             
                         else:
                             if self.DEBUG:
@@ -947,7 +970,8 @@ class InternetRadioAdapter(Adapter):
                         
                         self.vlc_media = vlc.Media( str(self.persistent_data['current_stream_url']) )
                     
-                        print("vlc_player.audio_get_volume: " + str(self.vlc_player.audio_get_volume()))
+                        if self.DEBUG:
+                            print("vlc_player.audio_get_volume: " + str(self.vlc_player.audio_get_volume()))
                     
                     
                         # setting media to the media player
@@ -1005,6 +1029,7 @@ class InternetRadioAdapter(Adapter):
                         #self.vlc_player.stop()
                         
                     except Exception as ex:
+                        player_start_failed = True
                         if self.DEBUG:
                             print("caught error starting playing of VLC player: ", ex)
                     
@@ -1136,7 +1161,8 @@ class InternetRadioAdapter(Adapter):
                                 environment["AUDIODEV"] = "bluealsa:00:00:00:00:00:00"
                     
                                 #my_command = "SDL_AUDIODRIVER=alsa UDIODEV=bluealsa:DEV=" + str(self.persistent_data['bluetooth_device_mac']) + " ffplay -nodisp -vn -infbuf -autoexit -volume " + str(self.persistent_data['volume']) + " " + str(self.persistent_data['current_stream_url'])
-                                my_command = "ffplay -nodisp -vn -infbuf -autoexit -volume " + str(self.persistent_data['volume']) + " " + str(self.persistent_data['current_stream_url'])
+                                # A list instead of a shell command, as the stream url can come from a playlist on the internet
+                                my_command = ("ffplay", "-nodisp", "-vn", "-infbuf", "-autoexit", "-volume", str(self.persistent_data['volume']), str(self.persistent_data['current_stream_url']) )
                     
                     
                                 if self.DEBUG:
@@ -1144,10 +1170,9 @@ class InternetRadioAdapter(Adapter):
                                     print("starting ffplay...")
                                 self.player = subprocess.Popen(my_command, 
                                                 env=environment,
-                                                shell=True,
                                                 stdin=subprocess.PIPE,
-                                                stdout=subprocess.PIPE,
-                                                stderr=subprocess.PIPE)
+                                                stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL)
                 
                 
                             else:
@@ -1160,8 +1185,8 @@ class InternetRadioAdapter(Adapter):
                                 self.player = subprocess.Popen(my_command, 
                                                 env=environment,
                                                 stdin=subprocess.PIPE,
-                                                stdout=subprocess.PIPE,
-                                                stderr=subprocess.PIPE)
+                                                stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL)
                     
                         else:
                     
@@ -1187,15 +1212,14 @@ class InternetRadioAdapter(Adapter):
             
                             command_array = omx_command.split(' ')
             
-                            environment = os.environ.copy()
                             environment["DISPLAY"] = ":0"
                             environment["LD_LIBRARY_PATH"] = "/opt/vc/lib"
                     
                             self.player = subprocess.Popen(command_array, 
                                                 env=environment,
                                                 stdin=subprocess.PIPE,
-                                                stdout=subprocess.PIPE,
-                                                stderr=subprocess.PIPE,
+                                                stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL,
                                                 bufsize=0,
                                                 close_fds=True)
                                                 
@@ -1215,13 +1239,18 @@ class InternetRadioAdapter(Adapter):
                             self.set_audio_volume(self.persistent_data['volume'])
                     
                     except Exception as ex:
+                        player_start_failed = True
                         if self.DEBUG:
                             print("Error starting audio player: " + str(ex))
                         
                         
                         
-                self.persistent_data['playing'] = True
-                self.set_status_on_thing("Playing")
+                if player_start_failed:
+                    self.persistent_data['playing'] = False
+                    self.set_status_on_thing("Error starting player")
+                else:
+                    self.persistent_data['playing'] = True
+                    self.set_status_on_thing("Playing")
                 
      
             #
@@ -1234,6 +1263,7 @@ class InternetRadioAdapter(Adapter):
                     self.persistent_data['playing'] = False
                     self.set_status_on_thing("Stopped")
                     self.get_artist() # sets now_playing data to none on the device and UI
+                    self.now_playing = ""
                     
                     
                     if self.use_vlc:
@@ -1452,7 +1482,7 @@ class InternetRadioAdapter(Adapter):
         try:
             if self.devices['internet-radio'] != None:
                 #self.devices['internet-radio'].properties['status'].set_cached_value_and_notify( str(status_string) )
-                self.devices['internet-radio'].properties['song'].update( str(song_string) )
+                self.devices['internet-radio'].properties['song'].update( str(song_string) if song_string != None else '' )
         except:
             print("Error setting song on internet radio device")
 
@@ -1463,7 +1493,7 @@ class InternetRadioAdapter(Adapter):
         try:
             if self.devices['internet-radio'] != None:
                 #self.devices['internet-radio'].properties['status'].set_cached_value_and_notify( str(status_string) )
-                self.devices['internet-radio'].properties['artist'].update( str(artist_string) )
+                self.devices['internet-radio'].properties['artist'].update( str(artist_string) if artist_string != None else '' )
         except:
             print("Error setting artist on internet radio device")
 
@@ -1519,6 +1549,8 @@ class InternetRadioAdapter(Adapter):
                 self.persistent_data['audio_output'] = list(self.vlc_devices.keys())[0]
             else:
                 self.persistent_data['audio_output'] = None
+
+            self.save_persistent_data()
                 
             if self.devices['internet-radio'] != None:
                 self.devices['internet-radio'].properties['audio output'].update( str(selection) )
@@ -1585,8 +1617,13 @@ class InternetRadioAdapter(Adapter):
 
 
     def scrape_url_from_playlist(self, url):
-        response = requests.get(url)
-        data = response.text
+        data = ""
+        try:
+            response = requests.get(url, timeout=10)
+            if response.ok:
+                data = response.text
+        except Exception as ex:
+            print("Error loading playlist: " + str(ex))
         url = None
         #if self.DEBUG:
         #    print("playlist data: " + str(data))
@@ -1597,13 +1634,13 @@ class InternetRadioAdapter(Adapter):
             if 'http' in line:
                 url_part = line.split("http",1)[1]
                 if url_part != None:
-                    url = "http" + str(url_part)
+                    url = "http" + str(url_part).strip()
                     if self.DEBUG:
                         print("Extracted URL: " + str(url))
                     break
                     
         if url == None:
-            set_status_on_thing("Error with station")
+            self.set_status_on_thing("Error with station")
             
         return url
 
@@ -1614,8 +1651,11 @@ class InternetRadioAdapter(Adapter):
             print("Shutting down Internet Radio.")
         self.set_status_on_thing("Bye")
         #self.devices['internet-radio'].connected_notify(False)
-        self.save_persistent_data()
+        # Stopping the player also remembers that the radio is off, but after a restart it should continue as before
+        power = self.persistent_data['power']
         self.set_radio_state(False)
+        self.persistent_data['power'] = power
+        self.save_persistent_data()
         self.running = False
         #if self.player != None:
         #    self.player.stdin.write(b'q')
@@ -1639,27 +1679,21 @@ class InternetRadioAdapter(Adapter):
             print("Saving to persistence data store")
 
         try:
-            if not os.path.isfile(self.persistence_file_path):
-                open(self.persistence_file_path, 'a').close()
-                if self.DEBUG:
-                    print("Created an empty persistence file")
-            else:
-                if self.DEBUG:
-                    print("Persistence file existed. Will try to save to it.")
-
-            with open(self.persistence_file_path) as f:
-                if self.DEBUG:
-                    print("saving: " + str(self.persistent_data))
-                try:
-                    json.dump( self.persistent_data, open( self.persistence_file_path, 'w+' ) )
-                except Exception as ex:
-                    print("Error saving to persistence file: " + str(ex))
-                return True
+            os.makedirs(os.path.dirname(self.persistence_file_path), exist_ok=True)
+            if self.DEBUG:
+                print("saving: " + str(self.persistent_data))
+            # Write to a temporary file first, so that a crash or power loss can't damage the existing data
+            temporary_path = self.persistence_file_path + '.tmp'
+            with open(temporary_path, 'w') as f:
+                json.dump( self.persistent_data, f )
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, self.persistence_file_path)
+            return True
             #self.previous_persistent_data = self.persistent_data.copy()
 
         except Exception as ex:
-            if self.DEBUG:
-                print("Error: could not store data in persistent store: " + str(ex) )
+            print("Error: could not store data in persistent store: " + str(ex) )
             return False
 
 
@@ -1959,7 +1993,7 @@ class InternetRadioProperty(Property):
         try:
             if self.title == 'station':
                 self.device.adapter.set_radio_station(str(value))
-                self.device.adapter.set_radio_state(True) # If the user changes the station, we also play it.
+                # If the user changes the station, we also play it. That is done by set_radio_station.
                 #self.update(value)
 
             if self.title == 'power':
@@ -1975,10 +2009,10 @@ class InternetRadioProperty(Property):
                 #self.device.adapter.set_radio_state(True) # If the user changes the output, it should switch to that output.
                
         except Exception as ex:
-            if self.DEBUG:
+            if self.device.DEBUG:
                 print("set_value error: " + str(ex))
         
-        if meta != None:
+        if meta != None and self.device.DEBUG:
             print("set value: meta: " + str(meta))
 
 
@@ -2015,7 +2049,11 @@ def get_audio_controls():
             except:
                 continue
             
-            card_id = int(line_a[5])
+            card_match = re.match(r"card (\d+):\s*(.+?)\s*\[(.+)\]", line_a)
+            device_match = re.search(r"\[(.+)\]", line_b)
+            if card_match == None or device_match == None:
+                continue
+            card_id = int(card_match.group(1))
             #print("card id = " + str(card_id))
             
             
@@ -2025,15 +2063,15 @@ def get_audio_controls():
             #print("device id = " + str(device_id))
             
             
-            simple_card_name = re.findall(r"\:([^']+)\[", line_a)[0]
+            simple_card_name = card_match.group(2)
             simple_card_name = str(simple_card_name).strip()
             
             #print("simple card name = " + str(simple_card_name))
             
-            full_card_name   = re.findall(r"\[([^']+)\]", line_a)[0]
+            full_card_name   = card_match.group(3)
             #print("get_audio_controls: full card name = " + str(full_card_name))
             
-            full_device_name = re.findall(r"\[([^']+)\]", line_b)[0]
+            full_device_name = device_match.group(1)
             #print("get_audio_controls: full device name = " + str(full_device_name))
             
             human_device_name = str(full_device_name)
@@ -2185,4 +2223,5 @@ def run_command(cmd, timeout_seconds=20):
 
     except Exception as e:
         print("Error running command: "  + str(e))
-        
+
+    return '' # always return text, so that the output can be searched
